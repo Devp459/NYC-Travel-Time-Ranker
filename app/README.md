@@ -4,10 +4,12 @@ A Streamlit app that ranks Citi Bike, Yellow taxi and Uber/Lyft by typical trip 
 
 Pick a start and an end zone from the dropdowns, or click two zones on the map. The first click sets the start and the second sets the end. The app shows the fastest mode, a usual range (10th to 90th percentile) for each mode, a route map, and a "Will I make it on time?" slider.
 
+The "Fastest from here" tab colors every taxi zone on a city map by the mode that is fastest from your start, counts how many zones each mode wins, and plots typical trip time against distance for every destination and mode.
+
 ## Run it
 
 ```
-pip install streamlit pandas pydeck
+pip install streamlit pandas pydeck altair
 streamlit run app.py
 ```
 
