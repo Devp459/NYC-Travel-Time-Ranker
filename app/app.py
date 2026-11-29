@@ -13,6 +13,7 @@ import math
 import random
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import pydeck as pdk
 import streamlit as st
@@ -421,6 +422,88 @@ def route_map(zones, pu, do, view=None):
                     tooltip={"text": "{zone}\n{borough}"})
 
 
+def rgb(hex_color):
+    h = hex_color.lstrip("#")
+    return [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+
+
+@st.cache_data(show_spinner="Ranking every zone...")
+def fastest_from(pu):
+    zone, boro, look = load()
+    zones = load_zones()
+    cent = zones[1] if zones is not None else {}
+    names = dict(zip(look.zone, look.zone_name))
+    rows = []
+    for do in sorted(int(z) for z in look.zone if 1 <= z <= 263 and z != pu):
+        res, _ = predict(zone, boro, look, pu, do)
+        dist = miles(cent[pu], cent[do]) if pu in cent and do in cent else None
+        for i, r in res.iterrows():
+            rows.append({"do": do, "zone_name": names.get(do, str(do)), "mode": r["mode"], "minutes": r["minutes"],
+                         "low": r["low"], "high": r["high"], "based on": r["based on"], "rank": i + 1, "miles": dist})
+    return pd.DataFrame(rows, columns=["do", "zone_name", "mode", "minutes", "low", "high", "based on", "rank", "miles"])
+
+
+def city_map(zones, pu, table):
+    gj, cent = zones
+    best = table[table["rank"] == 1].set_index("do")
+    feats = []
+    for f in gj["features"]:
+        z = int(f["properties"]["zone_id"])
+        if z == pu:
+            fill, txt = START_RGB + [235], "Your start"
+        elif z in best.index:
+            b = best.loc[z]
+            est = "" if b["based on"] == "zone pair" else " (estimate)"
+            fill, txt = rgb(MODE[b["mode"]]["c"]) + [175], f'{b["mode"]}, about {b["minutes"]:.0f} min{est}'
+        else:
+            fill, txt = [255, 255, 255, 14], "No data"
+        feats.append({**f, "properties": {**f["properties"], "fill": fill, "fastest": txt}})
+    la, lo = cent.get(pu, (40.73, -73.94))
+    layer = pdk.Layer("GeoJsonLayer", {"type": "FeatureCollection", "features": feats}, id="fastest",
+                      filled=True, stroked=True, get_fill_color="properties.fill", get_line_color=[13, 17, 23, 220],
+                      line_width_min_pixels=0.6, pickable=True, auto_highlight=True, highlight_color=[255, 255, 255, 70])
+    return pdk.Deck(layers=[layer], initial_view_state=pdk.ViewState(latitude=la, longitude=lo, zoom=10.2),
+                    map_style="https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+                    tooltip={"text": "{zone}\n{fastest}"})
+
+
+def time_chart(table, do):
+    d = table.dropna(subset=["miles"])
+    scale = alt.Scale(domain=list(MODE), range=[MODE[m]["c"] for m in MODE])
+    x = alt.X("miles:Q", title="Distance from your start (miles)")
+    y = alt.Y("minutes:Q", title="Typical trip time (min)")
+    pts = alt.Chart(d).mark_circle(size=42, opacity=0.7).encode(
+        x=x, y=y, color=alt.Color("mode:N", scale=scale, legend=alt.Legend(orient="top", title=None)),
+        tooltip=[alt.Tooltip("zone_name:N", title="To"), alt.Tooltip("mode:N", title="Mode"),
+                 alt.Tooltip("minutes:Q", title="Minutes", format=".0f"), alt.Tooltip("miles:Q", title="Miles", format=".1f")])
+    mark = alt.Chart(d[d["do"] == do]).mark_point(size=260, filled=False, strokeWidth=2.5, color="#FFFFFF").encode(x=x, y=y)
+    return ((pts + mark).properties(height=360)
+            .configure(background="#151B23", padding=18)
+            .configure_view(strokeWidth=0)
+            .configure_axis(labelColor="#93A1B3", titleColor="#93A1B3", gridColor="#2D3846", domainColor="#2D3846",
+                            labelFontSize=13, titleFontSize=13)
+            .configure_legend(labelColor="#E8EDF3", labelFontSize=14, symbolSize=140))
+
+
+def explore_tab(zones, pu, do, start_label):
+    table = fastest_from(pu)
+    if table.empty:
+        st.info("No trip history from this zone.")
+        return
+    wins = table[table["rank"] == 1]["mode"].value_counts()
+    legend = "".join(f'<span><span class="dot" style="background:{MODE[m]["c"]}"></span>{m}: fastest to <b>{wins.get(m, 0)}</b> zones</span>'
+                     for m in MODE)
+    st.markdown(f'<div class="box up"><h4>Fastest from {start_label}</h4>'
+                '<div class="hint">Every zone is colored by the mode that gets there fastest at rush hour. Hover a zone for the time.</div>'
+                f'<div class="legend">{legend}</div></div>', unsafe_allow_html=True)
+    if zones is not None:
+        st.pydeck_chart(city_map(zones, pu, table), height=480)
+    st.markdown('<div class="box up"><h4>Trip time by distance</h4>'
+                '<div class="hint">One dot per destination and mode. The white ring is the trip you picked.</div></div>',
+                unsafe_allow_html=True)
+    st.altair_chart(time_chart(table, do), width="stretch")
+
+
 # ----------------------------------------------------------------------------- trip selection
 def init_state(labels, find):
     st.session_state.setdefault("start", find("Times Sq") or labels[0])
@@ -645,12 +728,14 @@ def main():
         st.warning("No trip history for this pair in any mode.")
         st.stop()
 
-    tab_trip, tab_acc, tab_about = st.tabs(["Your trip", "How accurate is this?", "About the data"])
+    tab_trip, tab_city, tab_acc, tab_about = st.tabs(["Your trip", "Fastest from here", "How accurate is this?", "About the data"])
     with tab_trip:
         winner_card(res)
         summary_tiles(res, zones, pu, do)
         top = mode_cards(res, missing)
         make_it_section(res, top)
+    with tab_city:
+        explore_tab(zones, pu, do, st.session_state.start)
     with tab_acc:
         accuracy_tab()
     with tab_about:
