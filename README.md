@@ -25,26 +25,31 @@ Map apps give one route and one time. They don't say which mode is usually faste
 **Model built**
 - [x] Build features and the baseline (historical median)
 - [x] Train the quantile gradient-boosted model (p10, p50 and p90 for bike, taxi and FHV)
-- [ ] Set up evaluation: time-based split, MAE, interval coverage
+- [x] Set up evaluation: time-based split, MAE, interval coverage (`08_evaluate`)
 
 **Ranker live**
-- [ ] Ranking logic and prediction output
-- [ ] App interface: two-location input and results
-- [ ] Map and charts
+- [ ] Ranking logic and prediction output (code done in `rank_modes.py`; `07_rank_modes` still needs a run with saved outputs)
+- [x] App interface: two-location input and results
+- [x] Map and charts
 
 
-## Results so far
+## Results
 
-Train on the earlier months, test on October, weekdays 4 to 7 PM. "Inside range" is how often the real trip time fell between the predicted 10th and 90th percentile (the target is about 80%).
+From `08_evaluate`. Both models are scored on the same October test trips, weekdays 4 to 7 PM, after training only on earlier months. "Inside p10-p90" is how often the real trip time fell inside the predicted range (the target is 80%).
 
-| Mode | Model | Test trips | MAE (min) | Inside range |
-|---|---|---|---|---|
-| Bike | Median baseline | 978,821 | 3.89 | 80.9% |
-| Bike | Gradient-boosted model | 978,821 | 3.63 | 81.8% |
-| Taxi | Median baseline | 20,505 | 6.81 | 69.9% |
-| FHV | Median baseline | 23,099 | 9.14 | 75.5% |
+| Mode | Model | Test trips | MAE (min) | Median error (min) | Inside p10-p90 | Range width (min) |
+|---|---|---|---|---|---|---|
+| Citi Bike | Median baseline | 978,821 | 3.89 | 2.07 | 80.9% | 11.1 |
+| Citi Bike | Quantile GBM | 978,821 | 3.63 | 2.05 | 81.9% | 11.1 |
+| Yellow Taxi | Median baseline | 20,505 | 5.92 | 3.50 | 73.3% | 14.7 |
+| Yellow Taxi | Quantile GBM | 20,505 | 4.68 | 3.07 | 76.1% | 12.8 |
+| Uber/Lyft | Median baseline | 23,099 | 8.06 | 4.68 | 75.0% | 20.6 |
+| Uber/Lyft | Quantile GBM | 23,099 | 5.25 | 3.48 | 74.8% | 14.2 |
 
-Taxi and FHV model results will be added once the evaluation is done. The taxi and FHV numbers are low-sample for now because we only pulled about 1 to 5% of those trips.
+- The GBM beats the baseline for every mode. MAE saved, with a 95% interval from resampling zone pairs: Citi Bike 0.25 min (0.24 to 0.27), Yellow Taxi 1.23 min (1.13 to 1.34), Uber/Lyft 2.81 min (2.68 to 2.93).
+- Citi Bike meets the 80% range target. Taxi and Uber/Lyft land at about 75%, so their ranges are a little too narrow.
+- Walk-forward check of the baseline: Citi Bike error falls from about 5.1 min (test April) to about 4.7 (July) to 3.9 (October) as more months are added to training.
+- Taxi and Uber/Lyft numbers here come from the all-hours API sample in `clean_taxi_fhv`. The app's accuracy panel uses the rush-hour pull, so its taxi and Uber/Lyft numbers differ. Citi Bike is the same in both.
 
 ## Data
 
