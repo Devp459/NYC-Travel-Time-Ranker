@@ -81,6 +81,7 @@ modeling/
   06_train_quantile_gbm.ipynb      Train and save the quantile models
   07_rank_modes.ipynb              Rank the three modes for a trip, build the rankings table, check it on October
   rank_modes.py                    The ranking code on its own (pandas + lightgbm), for the app to import
+  08_evaluate.ipynb                Evaluate the baseline and the GBM: split check, scores, breakdowns, walk-forward check
 preview_datasets.py                Peek at the first rows of the API datasets
 ```
 
@@ -96,12 +97,15 @@ Everything runs in Databricks as notebooks. Each team member runs the notebooks 
 6. `04_bike_features_baseline` (the last cell builds the baselines for all modes)
 7. `06_train_quantile_gbm`
 8. `07_rank_modes` (needs the models from 06 and the October predictions from its evaluation cell)
+9. `08_evaluate` (needs `gbm_test_predictions` from 06; uses `ranking_check` from 07 if it is there)
 
 Check the schema and volume names at the top of each notebook. Notebook 03 reads the taxi and FHV tables from `YELLOW_TABLE` and `FHV_TABLE`, so these must point to where you loaded them.
 
 Notebook 06 saves 9 models (`<mode>_q10`, `_q50`, `_q90`), a `model_spec.json`, and two lookup files (`zone_features.csv`, `traffic_features.csv`) to a volume folder. The app needs all of them.
 
 Notebook 07 adds `mode_limits.json` to the same folder (the longest trip each mode is ranked for) and saves two tables: `mode_rankings` (every zone pair, hour and weekday, ranked, with p10 / p50 / p90 per mode) and `ranking_check`. Every notebook skips a build step when its output already exists; set `REBUILD = True` to redo it. Charts are saved as PNGs in a `figures` folder in the volume.
+
+Notebook 08 saves three tables: `eval_summary` (one row per mode and model), `eval_breakdown` (error by hour, trip length, borough and zone-pair history) and `eval_backtest` (the baseline tested on April, July and October, each trained only on earlier months). Its last cell prints a results table ready for this README and the report.
 
 ## Tools and workflow
 
