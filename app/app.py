@@ -17,7 +17,7 @@ import pandas as pd
 import pydeck as pdk
 import streamlit as st
 
-#  settings
+# ----------------------------------------------------------------------------- settings
 HERE = Path(__file__).parent
 MODE_LABEL = {"bike": "Citi Bike", "taxi": "Yellow taxi", "fhv": "Uber/Lyft (FHV)"}
 MODE = {
@@ -30,6 +30,7 @@ BASIS = {
     "other car mode": "estimate based on the other car mode's real trips on this pair",
     "distance estimate": "estimate from distance (few real trips for this exact pair)",
     "borough pair": "rough: borough-to-borough average",
+    "model": "predicted by our model (distance, zones, traffic)",
 }
 START_RGB, END_RGB = [45, 212, 191], [255, 122, 144]
 # test month Oct 2025, trained on Jan/Apr/Jul (notebook 04)
@@ -42,7 +43,7 @@ MAP_KEY = "tripmap"
 
 st.set_page_config(page_title="NYC Travel-Time Ranker", page_icon="🗽", layout="centered")
 
-# styles
+# ----------------------------------------------------------------------------- styles
 CSS = """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Inter:wght@500;600;700;800&family=JetBrains+Mono:wght@700;800&family=Space+Grotesk:wght@600;700&display=swap');
@@ -168,7 +169,7 @@ CSS = """
 """
 
 
-# data
+# ----------------------------------------------------------------------------- data
 @st.cache_data
 def load():
     zone = pd.read_csv(HERE / "baseline_zone.csv")
@@ -249,7 +250,7 @@ def mode_models():
     return served, fits, ratios
 
 
-#  prediction
+# ----------------------------------------------------------------------------- prediction
 def pair_row(zone, mode, pu, do):
     rows = zone[(zone["mode"] == mode) & (zone.pu_zone == pu) & (zone.do_zone == do)]
     return rows.iloc[0] if len(rows) else None
@@ -296,6 +297,43 @@ def predict(zone, boro, look, pu, do):
     return df.sort_values("minutes").reset_index(drop=True), missing
 
 
+@st.cache_resource
+def load_ranker():
+    """Dev's model ranker, if rank_modes.py and the models folder are next to app.py."""
+    if not (HERE / "rank_modes.py").exists() or not (HERE / "models" / "model_spec.json").exists():
+        return None
+    try:
+        import sys
+        sys.path.insert(0, str(HERE))
+        from rank_modes import ModeRanker
+        return ModeRanker(str(HERE / "models"))
+    except Exception as e:
+        print("model ranker not loaded:", e)
+        return None
+
+
+def predict_model(ranker, pu, do):
+    """Model prediction: average p10/p50/p90 over weekday 4-7 PM, then rank. Returns None if it fails."""
+    import rank_modes as rm
+    try:
+        q = pd.DataFrame([(pu, do, h, d) for h in ranker.spec["hours"] for d in rm.WEEKDAYS],
+                         columns=["pu_zone", "do_zone", "hour", "dow"])
+        p = ranker.predict_many(q)
+        if p.empty:
+            return None
+        avg = p.groupby("mode")[["p10", "p50", "p90"]].mean().reset_index()
+        avg[["pu_zone", "do_zone", "hour", "dow"]] = [pu, do, 0, 0]
+        ranked = rm.rank_modes(avg).sort_values("rank")
+    except Exception as e:
+        print("model prediction failed:", e)
+        return None
+    df = pd.DataFrame({"mode": ranked["mode"].map(MODE_LABEL), "minutes": ranked["p50"], "low": ranked["p10"],
+                       "high": ranked["p90"], "based on": "model"}).reset_index(drop=True)
+    df.attrs["confidence"] = ranked["confidence"].iloc[0]
+    missing = [MODE_LABEL[m] for m in MODE_LABEL if m not in set(ranked["mode"])]
+    return df, missing
+
+
 def on_time_chance(t, lo, med, hi):
     """Rough P(trip <= t) by joining the 10th/50th/90th percentiles with straight lines."""
     pts = [(lo - (med - lo), 0.0), (lo, 0.1), (med, 0.5), (hi, 0.9), (hi + (hi - med), 1.0)]
@@ -307,7 +345,7 @@ def on_time_chance(t, lo, med, hi):
     return 1.0
 
 
-# drawings
+# ----------------------------------------------------------------------------- drawings
 def bullet(mode, cls=""):
     m = MODE[mode]
     return f'<div class="bul {cls}" style="background:{m["c"]};color:{m["ink"]}">{m["k"]}</div>'
@@ -377,7 +415,7 @@ def flat_skyline(color):
 
 
 def page_background():
-    photo = local_image("background.jpg", "background.jpeg", "background.png", "background.webp")
+    photo = local_image("background.webp", "background.jpg", "background.jpeg", "background.png")
     if photo:
         layers = (f"linear-gradient(180deg,rgba(13,17,23,.50) 0%,rgba(13,17,23,.72) 40%,rgba(13,17,23,.86) 100%),"
                   f"url({photo})")
@@ -508,8 +546,10 @@ def winner_card(res):
                else f"Basically tied with {res.iloc[1]['mode']}.")
     else:
         why = "The only mode with trip history for this pair."
+    sure = {"clear": " Clear call.", "likely": " Likely call.", "toss-up": " Close call."}.get(res.attrs.get("confidence"), "")
+    why += sure
     c = MODE[best["mode"]]["c"]
-    tag = " · ESTIMATE" if best["based on"] != "zone pair" else ""
+    tag = " · ESTIMATE" if best["based on"] not in ("zone pair", "model") else ""
     st.markdown(
         f'<div class="hero up" style="--win:{c};--winglow:{c}33;border-color:{c}66">'
         f'<div class="k">FASTEST AT RUSH HOUR{tag}</div><div class="row">{bullet(best["mode"])}'
@@ -521,7 +561,9 @@ def summary_tiles(res, zones, pu, do):
     best = res.iloc[0]
     saves = res["minutes"].max() - best["minutes"]
     dist = miles(zones[1][pu], zones[1][do]) if zones and pu in zones[1] and do in zones[1] else None
-    tiles = [("TIME SAVED", f"{saves:.0f} min", "vs. the slowest mode"),
+    saved_tile = (("TIME SAVED", f"{saves:.0f} min", "vs. the slowest mode") if len(res) > 1
+                  else ("TIME SAVED", "Only option", "no other mode is ranked for this trip"))
+    tiles = [saved_tile,
              ("USUAL RANGE", f"{best['low']:.0f}–{best['high']:.0f} min", f"{best['mode']}, most trips land here"),
              ("DISTANCE", f"{dist:.1f} mi" if dist else "—",
               "straight line between zones" if dist else "add zones.geojson to see this")]
@@ -547,8 +589,8 @@ def mode_cards(res, missing):
             f'<div class="note" style="margin-top:4px">Usually {r["low"]:.0f} to {r["high"]:.0f} min · {BASIS[r["based on"]]}</div></div>'
             f'<div class="mins num">{r["minutes"]:.0f}<small>min, typical</small></div></div>')
     for m in missing:
-        why = ("Citi Bike doesn't serve one of these zones." if m == "Citi Bike"
-               else "No trips for this mode in one of these zones.")
+        why = ("Not ranked for this trip (too far, or a zone Citi Bike doesn't serve)." if m == "Citi Bike"
+               else "Not ranked for this trip (no trip history or too far).")
         cards.append(f'<div class="card off">{bullet(m, "sm")}<div class="body"><div class="nm">{m}</div>'
                      f'<div class="note">{why}</div></div><div class="mins" style="font-size:18px;color:var(--dim)">no data</div></div>')
     st.markdown('<div class="lbl">ALL MODES, FASTEST FIRST</div>' + "".join(cards) +
@@ -576,25 +618,76 @@ def make_it_section(res, top):
                     f'({best_p * 100:.0f}% chance of making it).</div>', unsafe_allow_html=True)
 
 
+@st.cache_data
+def load_eval():
+    """Vaibhav's evaluation (notebook 08): eval_summary.csv, saved next to app.py. None if missing."""
+    p = HERE / "eval_summary.csv"
+    if not p.exists():
+        return None
+    try:
+        d = pd.read_csv(p)
+        need = {"mode", "model", "trips", "MAE", "coverage"}
+        return d if need <= set(d.columns) else None
+    except Exception as e:
+        print("eval_summary.csv not loaded:", e)
+        return None
+
+
+def _metric_row(name, width_pct, color, text, name_w=110):
+    return (f'<div class="ot"><div class="n" style="width:{name_w}px;color:var(--mut)">{name}</div><div class="bar">'
+            f'<div class="fill" style="width:{width_pct:.0f}%;background:{color}"></div></div>'
+            f'<div class="p num" style="color:{color if color.startswith("var(--") else "inherit"}">{text}</div></div>')
+
+
 def accuracy_tab():
+    ev = load_eval()
     st.markdown('<div class="box up"><h4>How close are the predictions?</h4>'
-                '<div class="hint">Trained on January, April and July 2025, tested on October 2025 (weekdays, 4 to 7 PM).</div></div>',
-                unsafe_allow_html=True)
-    mae_max = max(v[1] for v in BASELINE_METRICS.values()) * 1.25
+                '<div class="hint">Trained on January, April and July 2025, tested on October 2025 (weekdays, 4 to 7 PM).'
+                + (' Our model is compared with a simple baseline: the median of past trips on the same pair of zones.'
+                   if ev is not None else '') + '</div></div>', unsafe_allow_html=True)
+    if ev is None:
+        mae_max = max(v[1] for v in BASELINE_METRICS.values()) * 1.25
+        rows = []
+        for i, (m, (n, mae, cov)) in enumerate(BASELINE_METRICS.items()):
+            ok = "var(--good)" if cov >= 0.8 else "var(--warn)"
+            rows.append(
+                f'<div class="card up" style="animation-delay:{.1 * i:.2f}s">{bullet(m, "sm")}<div class="body">'
+                f'<div class="nm">{m} <span class="note">{n:,} test trips</span></div>'
+                + _metric_row("Avg. error", mae / mae_max * 100, MODE[m]["c"], f"{mae:.1f}")
+                + _metric_row("In range", cov * 100, ok, f"{cov * 100:.0f}%") + '</div></div>')
+        st.markdown("".join(rows), unsafe_allow_html=True)
+        return
+
+    mae_max = ev["MAE"].max() * 1.25
     rows = []
-    for i, (m, (n, mae, cov)) in enumerate(BASELINE_METRICS.items()):
-        ok = "var(--good)" if cov >= 0.8 else "var(--warn)"
+    for i, (key, m) in enumerate(MODE_LABEL.items()):
+        d = ev[ev["mode"] == key].set_index("model")
+        if "gbm" not in d.index or "baseline" not in d.index:
+            continue
+        g, b = d.loc["gbm"], d.loc["baseline"]
+        ok = "var(--good)" if g["coverage"] >= 0.8 else "var(--warn)"
+        gain = ""
+        if "MAE_gain" in d.columns and pd.notna(g.get("MAE_gain")):
+            gain = (f'<div class="note" style="margin-top:6px">Model is {g["MAE_gain"]:.1f} min closer on average'
+                    + (f' (95% range {g["gain_lo"]:.1f} to {g["gain_hi"]:.1f})' if pd.notna(g.get("gain_lo")) else "") + '</div>')
         rows.append(
             f'<div class="card up" style="animation-delay:{.1 * i:.2f}s">{bullet(m, "sm")}<div class="body">'
-            f'<div class="nm">{m} <span class="note">{n:,} test trips</span></div>'
-            f'<div class="ot"><div class="n" style="width:110px;color:var(--mut)">Avg. error</div><div class="bar">'
-            f'<div class="fill" style="width:{mae / mae_max * 100:.0f}%;background:{MODE[m]["c"]}"></div></div>'
-            f'<div class="p num">{mae:.1f}</div></div>'
-            f'<div class="ot"><div class="n" style="width:110px;color:var(--mut)">In range</div><div class="bar">'
-            f'<div class="fill" style="width:{cov * 100:.0f}%;background:{ok}"></div>'
-            f'<div style="position:absolute;left:80%;top:-4px;bottom:-4px;width:3px;background:var(--txt);opacity:.8"></div></div>'
-            f'<div class="p num" style="color:{ok}">{cov * 100:.0f}%</div></div></div></div>')
+            f'<div class="nm">{m} <span class="note">{int(g["trips"]):,} test trips</span></div>'
+            + _metric_row("Model error", g["MAE"] / mae_max * 100, MODE[m]["c"], f'{g["MAE"]:.1f}')
+            + _metric_row("Baseline error", b["MAE"] / mae_max * 100, "var(--mut)", f'{b["MAE"]:.1f}')
+            + _metric_row("In range", g["coverage"] * 100, ok, f'{g["coverage"] * 100:.0f}%')
+            + gain + '</div></div>')
     st.markdown("".join(rows), unsafe_allow_html=True)
+    st.caption("Error is the average miss in minutes (lower is better). In range is the share of real trips inside the "
+               "10th to 90th percentile range; the goal is 80%.")
+    figs = [("08_mae_gain.png", "How much the model beats the baseline"),
+            ("08_mae_by_distance.png", "Error by trip length"),
+            ("08_coverage_by_history.png", "Range coverage by how much history a pair has")]
+    shown = [(HERE / "figures" / f, t) for f, t in figs if (HERE / "figures" / f).exists()]
+    if shown:
+        with st.expander("More charts"):
+            for path, cap in shown:
+                st.image(str(path), caption=cap)
 
 
 def about_tab():
@@ -603,14 +696,17 @@ def about_tab():
         '• <b>Citi Bike</b> trip data, 2025 (NYC files)<br>'
         '• <b>Yellow taxi</b> trips from NYC TLC, weekdays 4 to 7 PM<br>'
         '• <b>Uber/Lyft</b> (High Volume FHV) trips from NYC TLC, weekdays 4 to 7 PM<br>'
+        '• <b>Traffic counts</b> from NYC DOT, matched to zones<br>'
         '• Everything is mapped to the 263 NYC <b>taxi zones</b>.<br><br>'
-        '<b>How a prediction is made:</b> for your two zones we take the median trip time and the 10th and 90th '
-        'percentiles for each mode. If that exact pair has too few trips, we estimate it from the other car mode on '
-        'the same pair, or from the distance. If a mode never serves one of the zones (like Citi Bike at JFK), it shows no data.'
+        '<b>How a prediction is made:</b> a quantile LightGBM model (gradient-boosted trees) predicts the 10th, 50th '
+        'and 90th percentile trip time for each mode, from the two zones, their boroughs, the hour, the weekday, the '
+        'distance between them and traffic. Nine models in all, trained on January, April and July 2025 and tested on '
+        'October. Modes are ranked by their typical (median) time. A mode is not ranked for trips longer than almost all '
+        'of its training trips (like Citi Bike to JFK). If the model files are missing, the app falls back to the '
+        'historical median for each zone pair.'
         '</div></div>', unsafe_allow_html=True)
 
 
-# ----------------------------------------------------------------------------- main
 def main():
     st.markdown(CSS, unsafe_allow_html=True)
     st.markdown(page_background(), unsafe_allow_html=True)
@@ -640,7 +736,9 @@ def main():
     zones = load_zones()
     map_section(zones, pu, do)
 
-    res, missing = predict(zone_df, boro_df, lookup, pu, do)
+    ranker = load_ranker()
+    out = predict_model(ranker, pu, do) if ranker else None
+    res, missing = out if out else predict(zone_df, boro_df, lookup, pu, do)
     if res.empty:
         st.warning("No trip history for this pair in any mode.")
         st.stop()
